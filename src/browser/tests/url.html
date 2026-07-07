@@ -1340,6 +1340,15 @@
   }
 </script>
 
+<script id=wpt_nonspecial_dot_dot_pops_segment>
+  // url-constructor: '..' against a non-special base must pop the last path
+  // segment (here the "C:/" segment); it is not a Windows drive letter.
+  {
+    const url = new URL('..', 'abc://x/y/z/C:/');
+    testing.expectEqual('abc://x/y/z/', url.href);
+  }
+</script>
+
 <script id=wpt_setter_host_with_slash>
   // url-setters: setting host to a value containing a '/' takes only the part
   // before the delimiter as the host (the rest is ignored).

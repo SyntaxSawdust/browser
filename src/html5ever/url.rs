@@ -40,6 +40,102 @@ fn ffi_guard<F: FnOnce() -> i32>(f: F) -> i32 {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(1)
 }
 
+fn is_normalized_windows_drive_segment(segment: &str) -> bool {
+    let bytes = segment.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && (bytes[1] == b':' || bytes[1] == b'|')
+}
+
+fn is_special_scheme(scheme: &str) -> bool {
+    matches!(scheme, "http" | "https" | "ws" | "wss" | "ftp" | "file")
+}
+
+fn is_path_segment_delimiter(ch: char, special: bool) -> bool {
+    ch == '/' || ch == '?' || ch == '#' || (special && ch == '\\')
+}
+
+fn is_single_dot_segment(segment: &str) -> bool {
+    segment == "." || segment.eq_ignore_ascii_case("%2e")
+}
+
+fn is_double_dot_segment(segment: &str) -> bool {
+    segment == ".."
+        || segment.eq_ignore_ascii_case(".%2e")
+        || segment.eq_ignore_ascii_case("%2e.")
+        || segment.eq_ignore_ascii_case("%2e%2e")
+}
+
+fn leading_parent_remainder(input: &str, special: bool) -> Option<&str> {
+    let mut rest = input;
+    loop {
+        let delimiter = rest
+            .char_indices()
+            .find(|(_, ch)| is_path_segment_delimiter(*ch, special));
+        let (segment, delimiter) = match delimiter {
+            Some((index, ch)) => (&rest[..index], Some((index, ch))),
+            None => (rest, None),
+        };
+
+        if is_double_dot_segment(segment) {
+            return match delimiter {
+                Some((index, '/' | '\\')) => Some(&rest[index + 1..]),
+                Some((index, '?' | '#')) => Some(&rest[index..]),
+                Some(_) => unreachable!(),
+                None => Some(""),
+            };
+        }
+
+        if !is_single_dot_segment(segment) {
+            return None;
+        }
+
+        match delimiter {
+            Some((index, '/' | '\\')) => rest = &rest[index + 1..],
+            Some((_, '?' | '#')) | None => return None,
+            Some(_) => unreachable!(),
+        }
+    }
+}
+
+fn drive_like_parent_base<'a>(base: &Url, input: &'a str) -> Option<(Url, &'a str)> {
+    if base.scheme() == "file" || base.cannot_be_a_base() {
+        return None;
+    }
+
+    let special = is_special_scheme(base.scheme());
+    let remainder = leading_parent_remainder(input, special)?;
+    let path = base.path();
+    let without_trailing_slash = path.strip_suffix('/')?;
+    let segment = without_trailing_slash
+        .rsplit('/')
+        .next()
+        .unwrap_or(without_trailing_slash);
+    if !is_normalized_windows_drive_segment(segment) {
+        return None;
+    }
+
+    let parent_end = without_trailing_slash
+        .rfind('/')
+        .map(|index| index + 1)
+        .unwrap_or(0);
+    let mut url = base.clone();
+    url.set_path(&without_trailing_slash[..parent_end]);
+    url.set_query(None);
+    url.set_fragment(None);
+    Some((url, remainder))
+}
+
+fn join_url(base: &Url, input: &str) -> Result<Url, url::ParseError> {
+    if let Some((parent_base, remainder)) = drive_like_parent_base(base, input) {
+        return if remainder.is_empty() {
+            Ok(parent_base)
+        } else {
+            parent_base.join(remainder)
+        };
+    }
+
+    base.join(input)
+}
+
 /// WHATWG "domain to ASCII" (UTS#46, non-transitional, beStrict=false). Writes
 /// a NUL-terminated owned buffer to *out_ptr / *out_len (caller frees with
 /// lpurl_free). Returns 0 on success, 1 if `host` is not a valid domain.
@@ -128,7 +224,7 @@ pub unsafe extern "C" fn url_parse_with_base(
     };
 
     match Url::parse(base_slice) {
-        Ok(base) => match base.join(slice) {
+        Ok(base) => match join_url(&base, slice) {
             Ok(url) => Box::into_raw(Box::new(url)),
             Err(e) => {
                 *err = e as i32;
@@ -158,7 +254,7 @@ pub unsafe extern "C" fn url_join(
         }
     };
 
-    match base.join(slice) {
+    match join_url(base, slice) {
         Ok(url) => Box::into_raw(Box::new(url)),
         Err(e) => {
             *err = e as i32;
@@ -194,7 +290,7 @@ pub unsafe extern "C" fn url_can_parse_with_base(
     };
 
     match Url::parse(base_slice) {
-        Ok(url) => url.join(slice).is_ok(),
+        Ok(url) => join_url(&url, slice).is_ok(),
         Err(_) => false,
     }
 }
@@ -701,13 +797,26 @@ pub unsafe extern "C" fn url_resolve_with_encoding(
         .filter(|&encoding| encoding != encoding_rs::UTF_8);
 
     let result = match encoding {
-        Some(encoding) => Url::options()
-            .base_url(base.as_ref())
-            .encoding_override(Some(&move |s| encode_query_ncr(encoding, s)))
-            .parse(slice),
+        Some(encoding) => match &base {
+            Some(base) => match drive_like_parent_base(base, slice) {
+                Some((parent_base, "")) => Ok(parent_base),
+                Some((parent_base, remainder)) => Url::options()
+                    .base_url(Some(&parent_base))
+                    .encoding_override(Some(&move |s| encode_query_ncr(encoding, s)))
+                    .parse(remainder),
+                None => Url::options()
+                    .base_url(Some(base))
+                    .encoding_override(Some(&move |s| encode_query_ncr(encoding, s)))
+                    .parse(slice),
+            },
+            _ => Url::options()
+                .base_url(base.as_ref())
+                .encoding_override(Some(&move |s| encode_query_ncr(encoding, s)))
+                .parse(slice),
+        },
         // Fallback to default.
         None => match &base {
-            Some(base) => base.join(slice),
+            Some(base) => join_url(base, slice),
             None => Url::parse(slice),
         },
     };
@@ -765,7 +874,7 @@ pub unsafe extern "C" fn url_resolve_without_encoding(
     };
 
     let result = match &base {
-        Some(base) => base.join(input),
+        Some(base) => join_url(base, input),
         None => Url::parse(input),
     };
     match result {
@@ -780,5 +889,78 @@ pub unsafe extern "C" fn url_resolve_without_encoding(
             *err = -1;
             EMPTY_OWNED_STRING
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn join(base: &str, input: &str) -> String {
+        join_url(&Url::parse(base).unwrap(), input)
+            .unwrap()
+            .to_string()
+    }
+
+    fn resolve_without_encoding(base: &str, input: &str) -> String {
+        let mut err = 123;
+        let owned = unsafe {
+            url_resolve_without_encoding(
+                base.as_ptr(),
+                base.len(),
+                input.as_ptr(),
+                input.len(),
+                &mut err,
+            )
+        };
+        assert_eq!(err, 0);
+        let bytes = unsafe { std::slice::from_raw_parts(owned.ptr, owned.len) };
+        let result = std::str::from_utf8(bytes).unwrap().to_string();
+        unsafe {
+            free_owned_string(owned);
+        }
+        result
+    }
+
+    #[test]
+    fn dot_dot_pops_drive_like_segment_for_non_file_urls() {
+        assert_eq!(join("abc://x/y/z/C:/", ".."), "abc://x/y/z/");
+        assert_eq!(join("http://x/y/z/C:/", ".."), "http://x/y/z/");
+        assert_eq!(join("abc://x/y/z/C|/", ".."), "abc://x/y/z/");
+        assert_eq!(join("abc://x/y/z/C:/?q#h", ".."), "abc://x/y/z/");
+    }
+
+    #[test]
+    fn leading_parent_segments_pop_drive_like_segment_before_suffix() {
+        assert_eq!(join("abc://x/y/z/C:/", "../a"), "abc://x/y/z/a");
+        assert_eq!(join("abc://x/y/z/C:/", "../?q"), "abc://x/y/z/?q");
+        assert_eq!(join("abc://x/y/z/C:/", "..#frag"), "abc://x/y/z/#frag");
+        assert_eq!(join("abc://x/y/z/C:/", "../../a"), "abc://x/y/a");
+        assert_eq!(join("abc://x/y/z/C:/", "./.."), "abc://x/y/z/");
+        assert_eq!(join("abc://x/y/z/C:/", "%2e%2e/a"), "abc://x/y/z/a");
+    }
+
+    #[test]
+    fn dot_dot_keeps_ordinary_joining_for_other_paths() {
+        assert_eq!(join("abc://x/y/z/C:/", "a"), "abc://x/y/z/C:/a");
+        assert_eq!(join("abc://x/y/z/w/", ".."), "abc://x/y/z/");
+        assert_eq!(join("abc://x/y/z/Ca/", ".."), "abc://x/y/z/");
+        assert_eq!(join("abc://x/y/z/C:", ".."), "abc://x/y/");
+    }
+
+    #[test]
+    fn dot_dot_preserves_cannot_be_a_base_errors() {
+        assert_eq!(
+            join_url(&Url::parse("abc:C:/").unwrap(), "..").unwrap_err(),
+            url::ParseError::RelativeUrlWithCannotBeABaseBase
+        );
+    }
+
+    #[test]
+    fn ffi_resolve_without_encoding_uses_drive_like_segment_fix() {
+        assert_eq!(
+            resolve_without_encoding("abc://x/y/z/C:/", ".."),
+            "abc://x/y/z/"
+        );
     }
 }
