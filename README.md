@@ -238,6 +238,13 @@ Here are the key features we have implemented:
 - [x] Network interception
 - [x] Respect `robots.txt` with option `--obey-robots`
 
+Support status guide:
+
+- **Supported today:** HTML loading and parsing, JavaScript execution, DOM APIs, Ajax (`XHR` and `fetch`), DOM dumping, CDP/websocket automation, click and input handling, cookies, custom headers, proxy support, network interception, and robots.txt enforcement.
+- **Improving / roadmap:** broad Web API and CDP coverage is still growing. Current tracked gaps include CORS [#2015](https://github.com/lightpanda-io/browser/issues/2015), IndexedDB [#2732](https://github.com/lightpanda-io/browser/issues/2732), Worker / SharedWorker [#2017](https://github.com/lightpanda-io/browser/issues/2017), EventSource / SSE [#2879](https://github.com/lightpanda-io/browser/issues/2879), and multi-context / multi-page support [#1096](https://github.com/lightpanda-io/browser/issues/1096).
+- **Compatibility caveats:** Puppeteer and Playwright compatibility is improving, and Playwright locator flows have a maintainer-confirmed working example [#564](https://github.com/lightpanda-io/browser/issues/564), but some automation features are still being tracked in the CDP roadmap [#2043](https://github.com/lightpanda-io/browser/issues/2043).
+- **Out of scope:** Lightpanda does not include a graphical rendering engine, so screenshot APIs are not supported [#492](https://github.com/lightpanda-io/browser/issues/492). Use HTML or markdown dumps, or pass the final HTML to a renderer when screenshots are required.
+
 NOTE: There are hundreds of Web APIs. Developing a browser (even just for headless mode) is a huge task. Coverage will increase over time.
 
 ## Build from sources
